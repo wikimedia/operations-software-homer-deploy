@@ -64,6 +64,9 @@ class NetboxDeviceDataPlugin(BaseNetboxDeviceData):
         self._qos_interfaces = {}
         self._rpm_probes = {}
         self._ibgp_config = {}
+        # Init at None, and set to a dict after the first Netbox query
+        # don't init at "empty dict" to diferentiate the first run from a "no bgp config on that host"
+        self._bgp_config = None
         self.device_id = self._device.metadata['netbox_object'].id
         self.role = self._device.metadata['netbox_object'].role
         self.hostname = self._device.metadata['netbox_object'].name
@@ -137,6 +140,132 @@ class NetboxDeviceDataPlugin(BaseNetboxDeviceData):
         if len(split_name) < 3 or len(split_name[1]) == 1:
             return True
         return False
+
+    @staticmethod
+    def _factor_bgp_group_options(group: dict) -> None:
+        """Deduplicate the inheritable options between a BGP group and its sessions, in place.
+
+        For each option, a session's value is its own if set, otherwise the group's.
+        - If all the sessions share the same value, it is set on the group.
+        - Sessions whose value is the same as the group's don't set the option.
+
+        Example: if all sessions have gshut, the group gets gshut and no session has it.
+        If the group has export policy 'A' and a session also has 'A', the session doesn't set it.
+        """
+        # Options that a session can inherit from its group, or override.
+        inheritable_options = ('import_policy', 'export_policy', 'shutdown', 'gshut', 'bfd')
+        for option in inheritable_options:
+            # The "not set" value for this option's type: '' for str, False for bool.
+            unset = type(group[option])()
+            # Each session's effective value: its own if set, else the group's. The set drops duplicates.
+            effective_values = {session[option] or group[option] for session in group['sessions']}
+            # If all sessions end up with the same value...
+            if len(effective_values) == 1:
+                # ...move that value up to the group.
+                group[option] = effective_values.pop()
+            for session in group['sessions']:
+                # If the session's effective value is what the group already provides...
+                if (session[option] or group[option]) == group[option]:
+                    # ...clear it on the session, since it would be redundant.
+                    session[option] = unset
+
+    def _get_bgp_config(self) -> dict[str, dict]:
+        """Return the BGP groups and sessions configured on this device in the netbox-bgp plugin.
+
+        Returns:
+            dict: peer group sorted by group name, each with its sessions sorted by peer IP.
+                  (like how it's sorted on Junos)
+
+        """
+        if self._bgp_config is not None:
+            return self._bgp_config
+
+        # TODO maybe later on, migrate to GraphQL
+        # Query active and offline (shutdown), ignore planned and failed sessions.
+        # filtering by status=['active', 'offline'] doens't work, so work around it by merging both queries
+        nb_sessions = (
+            list(self._api.plugins.bgp.bgpsession.filter(device_id=self.device_id, status='active'))
+            + list(self._api.plugins.bgp.bgpsession.filter(device_id=self.device_id, status='offline'))
+        )
+        if not nb_sessions:
+            self._bgp_config = {}
+            return self._bgp_config
+
+        bgp_groups: dict[str, dict] = {}
+        for nb_group in self._api.plugins.bgp.bgppeergroup.all():
+            # TODO later on, maybe raise an error if there is more than 1 import/export policy
+            # But for now we will enfore it with a netbox validator
+            bgp_groups[nb_group.name] = {
+                'import_policy': nb_group.import_policies[0].name if nb_group.import_policies else '',
+                'export_policy': nb_group.export_policies[0].name if nb_group.export_policies else '',
+                # Groups have no status and custom fields don't apply to whole groups (across all sites),
+                # so those attributes only change if all the sessions' attribute change
+                # to keep it human friendly in the router's config
+                'shutdown': False,
+                'gshut': False,
+                'dont_export': False,
+                'bfd': False,
+                'sessions': [],
+            }
+
+        for session in nb_sessions:
+            if not session.peer_group:
+                logger.error("%s: BGP session to %s has no peer group, skipping.",
+                             self.hostname, session.remote_address)
+                continue
+
+            # Netbox returns None instead of [] if no bgp_state modifier is set.
+            states = session.custom_fields.get('bgp_state') or []
+
+            peer_ip = ip_interface(session.remote_address.address).ip
+            local_ip = ip_interface(session.local_address.address).ip
+
+            export_policy = session.export_policies[0].name if session.export_policies else ''
+            if 'dont_export' in states:
+                if 'prepend_out' in states:
+                    logger.warning("%s: BGP session to %s has both dont_export and prepend_out, "
+                                   "dont_export takes priority.", self.hostname, peer_ip)
+                export_policy = 'BGP_reject'
+            elif 'prepend_out' in states:
+                # Prepend our AS by swapping the BGP_accept policy with BGP_wmf_prepend
+                terms = (export_policy or bgp_groups[session.peer_group.name]['export_policy']).split()
+                if 'BGP_accept' in terms:
+                    export_policy = ' '.join('BGP_wmf_prepend' if term == 'BGP_accept' else term
+                                             for term in terms)
+                else:
+                    logger.warning("%s: BGP session to %s has prepend_out but its export policy (%s) has no "
+                                   "BGP_accept term, not prepending.", self.hostname, peer_ip,
+                                   ' '.join(terms) or 'none')
+
+            bgp_groups[session.peer_group.name]['sessions'].append({
+                'import_policy': session.import_policies[0].name if session.import_policies else '',
+                'export_policy': export_policy,
+                'shutdown': session.status.value == 'offline',
+                'gshut': 'gshut' in states,
+                'peer_as': session.remote_as.asn,
+                'local_as': session.local_as.asn,
+                'peer_ip': peer_ip,
+                'local_ip': local_ip,
+                # The cookbook stores the device's neighbor description in the session name
+                # try description the name, then set to empty string
+                # Netbox validator should prevent from having no description
+                'description': session.description or session.name or '',
+                'bfd': bool(session.custom_fields.get('bfd')),  # bool() in case its None in Netbox
+                '_sort_key': (peer_ip.version, int(peer_ip)),
+            })
+
+        bgp_config: dict[str, dict] = {}
+        for group_name, group in sorted(bgp_groups.items()):
+            if not group['sessions']:
+                continue
+            group['sessions'].sort(key=lambda session: session['_sort_key'])
+            for session in group['sessions']:
+                del session['_sort_key']
+            self._factor_bgp_group_options(group)
+            bgp_config[group_name] = group
+
+        self._bgp_config = bgp_config
+        return bgp_config
 
     def _get_bgp_servers(self) -> dict:
         """Servers that need BGP configured on that router."""
