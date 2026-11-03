@@ -169,6 +169,63 @@ class NetboxDeviceDataPlugin(BaseNetboxDeviceData):
                     # ...clear it on the session, since it would be redundant.
                     session[option] = unset
 
+    def _get_circuits_by_ip_id(self, ip_id: int) -> Optional[list]:
+        """Return the circuit(s) the device's interface holding the given Netbox IP is connected to.
+
+        The interface is found from the cached GraphQL interfaces data, then run through _get_link_data(),
+        which follows the cable (directly or through a patch panel) to a circuit termination.
+        Sub-interfaces are handled by _get_link_data(), which looks at their parent's cable.
+        LAGs are handled here: a LAG has no cable, its members do, so each member is looked up instead.
+        A LAG can bundle several circuits, hence a list.
+
+        Arguments:
+            ip_id (int): the Netbox ID of the IP, e.g. a BGP session's local IP.
+
+        Returns:
+            list: pynetbox circuit records, sorted by Netbox ID, empty if the IP's interface has no circuit
+                  (e.g. a loopback, or a link to another of our devices).
+            None: if the IP isn't assigned to any of the device's interfaces, to let the caller log it.
+
+        """
+        interfaces = self.fetch_device_interfaces()
+
+        # Find the interface holding the IP.
+        # GraphQL returns IDs as strings, the REST API (pynetbox) as int.
+        nb_int = None
+        for interface in interfaces:
+            for ip in interface['ip_addresses']:
+                if int(ip['id']) == ip_id:
+                    nb_int = interface
+                    break
+            if nb_int is not None:
+                break
+        # If the session's IP is not used on the device there is something wrong,
+        # Return none to log better outside the function.
+        if nb_int is None:
+            return None
+
+        # A LAG has no cable, its members do. The possible LAG is the interface's parent if it's a
+        # sub-interface (e.g. ae0.101 -> ae0), or the interface itself (e.g. ae0).
+        base_name = nb_int['parent']['name'] if nb_int['parent'] else nb_int['name']
+        circuit_interfaces = [interface for interface in interfaces
+                              if interface['lag'] and interface['lag']['name'] == base_name]
+        if not circuit_interfaces:
+            # Not a LAG: use the interface itself, _get_link_data() looks at its parent's cable if needed
+            circuit_interfaces = [nb_int]
+
+        # Netbox IDs of the circuits connected to those interfaces.
+        # A set to de-duplicate, minus None for the interfaces not connected to a circuit.
+        circuit_ids = {self._get_link_data(interface)['circuit_nb_id'] for interface in circuit_interfaces} - {None}
+        if not circuit_ids:
+            # No circuit. Return early, also because filtering on id=[] would return all the circuits.
+            return []
+
+        # TODO Netbox limitation; look at getting the circuit's custom field after upgrading Netbox.
+        # The GraphQL interfaces query doesn't include the circuits' custom fields (e.g. state, ddos_protected),
+        # so get the full circuit objects from the REST API, all in one call.
+        # list() as the result is cached and iterated several times, while pynetbox returns a one-shot iterator.
+        return list(self._api.circuits.circuits.filter(id=list(circuit_ids)))
+
     def _get_bgp_config(self) -> dict[str, dict]:
         """Return the BGP groups and sessions configured on this device in the netbox-bgp plugin.
 
@@ -208,17 +265,42 @@ class NetboxDeviceDataPlugin(BaseNetboxDeviceData):
                 'sessions': [],
             }
 
+        # Circuits of the sessions' local IPs, cached as sessions often share a local IP, e.g. on IXPs
+        circuits_by_ip_id: dict[int, Optional[list]] = {}
         for session in nb_sessions:
             if not session.peer_group:
                 logger.error("%s: BGP session to %s has no peer group, skipping.",
                              self.hostname, session.remote_address)
                 continue
 
-            # Netbox returns None instead of [] if no bgp_state modifier is set.
-            states = session.custom_fields.get('bgp_state') or []
-
             peer_ip = ip_interface(session.remote_address.address).ip
             local_ip = ip_interface(session.local_address.address).ip
+
+            # Netbox returns None instead of [] if no bgp_state modifier is set.
+            states = set(session.custom_fields.get('bgp_state') or [])
+
+            local_ip_id = session.local_address.id
+            if local_ip_id not in circuits_by_ip_id:
+                circuits_by_ip_id[local_ip_id] = self._get_circuits_by_ip_id(local_ip_id)
+            circuits = circuits_by_ip_id[local_ip_id]
+            if circuits is None:
+                logger.warning("%s: local IP %s of the BGP session to %s is not assigned to any of the device's "
+                               "interfaces.", self.hostname, local_ip, peer_ip)
+                circuits = []
+
+            # Don't export prefixes on sessions going over a circuit set to dont_export.
+            # A LAG can bundle several circuits: only if all of them are set to it.
+            # Store a set of true/false if the state custom field is set to dont_export
+            circuits_dont_export = {circuit.custom_fields.get('state') == 'dont_export' for circuit in circuits}
+            # If they're all true (all lag members, or single circuit)
+            if circuits_dont_export == {True}:
+                # Inject dont_export to the BGP session states
+                states.add('dont_export')
+            # If all the LAG members have different states, then don't inject dont_export, but log the issue.
+            elif len(circuits_dont_export) > 1:
+                logger.warning("%s: BGP session to %s goes over circuits not all set to dont_export (%s), "
+                               "ignoring their state.", self.hostname, peer_ip,
+                               ', '.join(circuit.cid for circuit in circuits))
 
             export_policy = session.export_policies[0].name if session.export_policies else ''
             if 'dont_export' in states:
@@ -527,6 +609,7 @@ class NetboxDeviceDataPlugin(BaseNetboxDeviceData):
                     nb_int_desc: the interface description field from Netbox (default: None)
                     circuit_id: the circuit id of the connected circuit (default: None)
                     circuit_desc: the circuit description if present (default: empty string)
+                    circuit_nb_id: the Netbox ID of the connected circuit (default: None)
                     link_type: WMF link 'type' where needed, i.e. Core/Transit/Transpot (default: empty string)
                     z_dev: name of the device the interface connects to (default: empty string)
                     z_int: name of interface where the connection lands on connected device (default: empty string)
@@ -541,6 +624,7 @@ class NetboxDeviceDataPlugin(BaseNetboxDeviceData):
             "nb_int_desc": None,
             "circuit_id": None,
             "circuit_desc": '',
+            "circuit_nb_id": None,
             "link_type": '',
             "z_dev": '',
             "z_int": '',
@@ -660,6 +744,7 @@ class NetboxDeviceDataPlugin(BaseNetboxDeviceData):
             link_data['circuit_id'] = circuit['cid']
             link_data['circuit_desc'] = circuit['description']
             link_data['commit_rate'] = circuit['commit_rate']
+            link_data['circuit_nb_id'] = int(circuit['id'])
 
         return link_data
 
