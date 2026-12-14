@@ -453,13 +453,12 @@ class NetboxDeviceDataPlugin(BaseNetboxDeviceData):
             'evpn': ibgp_clusters[asn]['evpn'],
             'peers': {},
             'source_ips': {},
-            'ospf_ints': [],
             'ospf3': False if ibgp_clusters[asn]['evpn'] else True
         }
 
         # Get loopback IPs of local device
-        interfaces = self.fetch_device_interfaces()
-        loop_int = [interface for interface in interfaces if interface['name'] in LOOPBACK_INT_NAMES]
+        interfaces = {int_data['name']: int_data for int_data in self.fetch_device_interfaces()}
+        loop_int = [int_data for int_name, int_data in interfaces.items() if int_name in LOOPBACK_INT_NAMES]
         for address in loop_int[0]['ip_addresses']:
             ip_addr = ip_interface(address['address'])
             ibgp_config['source_ips'][ip_addr.version] = ip_addr.ip.compressed
@@ -504,17 +503,48 @@ class NetboxDeviceDataPlugin(BaseNetboxDeviceData):
                 ip_addr = ip_interface(address['address'])
                 ibgp_config['peers'][peer_name]['addresses'][ip_addr.version] = ip_addr.ip.compressed
 
-        # Generate list of interfaces that we enable OSPF(3) on
-        for interface in interfaces:
-            if interface['name'] in LOOPBACK_INT_NAMES:
-                ibgp_config['ospf_ints'].append(interface['name'])
-            if not interface['vrf'] and interface['connected_endpoints']:
-                remote_device = interface['connected_endpoints'][0]['device']['name']
-                if remote_device in cluster_members:
-                    ibgp_config['ospf_ints'].append(interface['name'])
-
+        # Populate list of intefaces to enable OSPF on
+        ibgp_config['ospf_ints'] = self._get_ospf_ints(interfaces, cluster_members)
         self._ibgp_config = ibgp_config
         return ibgp_config
+
+    def _get_ospf_ints(self, interfaces: dict, cluster_members: list) -> list:
+        """Iterates over device interfaces and returns a list of those that need to be enabled for OSPF,
+           based on whether the physical link is to another switch in the same cluster (as defined in sites.yaml).
+
+           Implements logic to find the correct interfaces whether they be the physical itself, a LAG that it
+           is part of, or an xlink irb or other subinterface"""
+
+        ospf_ints = set()
+        for int_name, int_data in interfaces.items():
+            if int_name in LOOPBACK_INT_NAMES:
+                ospf_ints.add(f"{int_name}.0")
+                continue
+            if int_data['connected_endpoints']:
+                remote_device = int_data['connected_endpoints'][0]['device']['name']
+                # We only enable OSPF on links to other cluster members:
+                if remote_device not in cluster_members:
+                    continue
+
+                # If the link is part of a LAG we need to enable on the LAG not member
+                link = interfaces[int_data['lag']['name']] if int_data['lag'] else int_data
+                # If the link has IPs we run OSPF on it directly, subint / unit 0
+                if link['ip_addresses'] and not link['vrf']:
+                    ospf_ints.add(f"{link['name']}.0")
+                    continue
+
+                # If it has no IPs we need to check if there is a vlan trunked on it matching a L3 IRB or a subint
+                port_vlans = interfaces[link['name']]['tagged_vlans']
+                irb_ints = [f"irb.{vlan['vid']}" for vlan in port_vlans if "xlink" in vlan['name'].lower()]
+                # Iterate over other device ints to find related irb's or subints
+                for device_int in interfaces.values():
+                    if device_int['vrf'] is not None:
+                        continue
+                    is_subint = device_int['parent'] and device_int['parent']['name'] == link['name']
+                    if device_int['name'] in irb_ints or is_subint:
+                        ospf_ints.add(device_int['name'])
+
+        return list(ospf_ints)
 
     def _get_port_block_speeds(self) -> Optional[Dict[int, int]]:
         """Returns a dict keyed by first port ID of every block of 4 ports and speed for QFX5120-48Y.
