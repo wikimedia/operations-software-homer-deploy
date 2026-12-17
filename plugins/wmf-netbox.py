@@ -544,7 +544,7 @@ class NetboxDeviceDataPlugin(BaseNetboxDeviceData):
                     if device_int['name'] in irb_ints or is_subint:
                         ospf_ints.add(device_int['name'])
 
-        return list(ospf_ints)
+        return sorted(ospf_ints)
 
     def _get_port_block_speeds(self) -> Optional[Dict[int, int]]:
         """Returns a dict keyed by first port ID of every block of 4 ports and speed for QFX5120-48Y.
